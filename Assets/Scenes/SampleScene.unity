@@ -496,14 +496,23 @@ MonoBehaviour:
   materialTemplate: {fileID: 0}
   brushTexture: {fileID: 0}
   maskTextureSize: 512
-  coverageGridSize: 128
   resetOnEnable: 1
   brushRadius: 40
   brushSpacing: 0.35
   brushStrength: 1
+  useRandomGrain: 1
+  grainBlockSize: 4
+  grainDensity: 0.532
+  grainStrengthJitter: 0.35
+  cleanCenterRadius: 0.45
+  grainEdgeBlend: 0.35
+  edgeDensityMultiplier: 0.4
+  edgeJitterMultiplier: 1
+  randomizeGrainEveryStamp: 1
+  grainSeed: 12037
   interactable: 1
   scratchOnPointerDown: 1
-  disableInteractionWhenComplete: 1
+  disableInteractionWhenComplete: 0
   completeThreshold: 0.7
   progressEventStep: 0.01
   onProgressChanged:

@@ -1,4 +1,3 @@
-using System;
 using UnityEngine;
 using UnityEngine.EventSystems;
 using UnityEngine.Events;
@@ -24,18 +23,29 @@ namespace ScratchCard
 
         [Header("Mask")]
         [SerializeField, Min(32)] private int maskTextureSize = 512;
+        [SerializeField] private FilterMode maskFilterMode = FilterMode.Point;
         [SerializeField] private bool resetOnEnable = true;
 
         [Header("Brush")]
         [SerializeField, Min(1f)] private float brushRadius = 40f;
         [SerializeField, Range(0.05f, 1f)] private float brushSpacing = 0.35f;
         [SerializeField, Range(0.01f, 1f)] private float brushStrength = 1f;
+        [SerializeField] private bool smoothBrushFalloff;
+        [SerializeField] private bool smoothBrushTextureSampling = true;
 
         [Header("Grain Brush")]
         [SerializeField] private bool useRandomGrain = true;
         [SerializeField, Min(2)] private int grainBlockSize = 2;
+        [SerializeField] private bool alignGrainToMaskGrid = true;
+        [SerializeField] private bool quantizeBrushToGrainGrid = true;
         [SerializeField, Range(0f, 1f)] private float grainDensity = 0.65f;
         [SerializeField, Range(0f, 1f)] private float grainStrengthJitter = 0.35f;
+        [SerializeField, Range(0f, 1f)] private float cleanCenterRadius = 0.45f;
+        [SerializeField, Range(0f, 1f)] private float grainEdgeBlend = 0.35f;
+        [SerializeField, Range(0f, 1f)] private float edgeDensityMultiplier = 0.4f;
+        [SerializeField, Range(0f, 1f)] private float edgeJitterMultiplier = 1f;
+        [SerializeField, Range(0f, 1f)] private float edgeChipChance = 0.18f;
+        [SerializeField, Range(0f, 1f)] private float edgeStepJitter = 0.2f;
         [SerializeField] private bool randomizeGrainEveryStamp = true;
         [SerializeField] private int grainSeed = 12037;
 
@@ -64,6 +74,8 @@ namespace ScratchCard
         private bool isComplete;
         private float lastReportedProgress = -1f;
         private int grainStampIndex;
+        private int stampGridOriginX;
+        private int stampGridOriginY;
 
         private Color32[] cachedBrushPixels;
         private int cachedBrushWidth;
@@ -360,7 +372,7 @@ namespace ScratchCard
                 {
                     name = $"{name} Scratch Mask",
                     wrapMode = TextureWrapMode.Clamp,
-                    filterMode = FilterMode.Bilinear
+                    filterMode = maskFilterMode
                 };
 
                 maskPixels = new Color32[size * size];
@@ -407,6 +419,11 @@ namespace ScratchCard
 
             if (maskTexture != null)
             {
+                if (maskTexture.filterMode != maskFilterMode)
+                {
+                    maskTexture.filterMode = maskFilterMode;
+                }
+
                 runtimeMaterial.SetTexture(ScratchMaskId, maskTexture);
             }
 
@@ -517,16 +534,19 @@ namespace ScratchCard
             int minY = Mathf.Clamp(Mathf.FloorToInt(centerY - radius), 0, size - 1);
             int maxY = Mathf.Clamp(Mathf.CeilToInt(centerY + radius), 0, size - 1);
             int grainSalt = useRandomGrain && randomizeGrainEveryStamp ? grainStampIndex++ : 0;
+            int blockSize = Mathf.Max(2, grainBlockSize);
+            stampGridOriginX = Mathf.FloorToInt(centerX - radius) / blockSize;
+            stampGridOriginY = Mathf.FloorToInt(centerY - radius) / blockSize;
 
             for (int y = minY; y <= maxY; y++)
             {
-                float normalizedY = (y - centerY) / radius;
-
                 for (int x = minX; x <= maxX; x++)
                 {
-                    float normalizedX = (x - centerX) / radius;
+                    GetBrushSamplePosition(x, y, centerX, centerY, radius, out float sampleX, out float sampleY);
+                    float normalizedX = (sampleX - centerX) / radius;
+                    float normalizedY = (sampleY - centerY) / radius;
                     float amount = EvaluateBrush(normalizedX, normalizedY) * brushStrength;
-                    amount *= EvaluateGrain(x, y, centerX, centerY, radius, grainSalt);
+                    amount *= EvaluateGrain(x, y, normalizedX, normalizedY, grainSalt);
 
                     if (amount <= 0f)
                     {
@@ -551,6 +571,34 @@ namespace ScratchCard
             }
         }
 
+        private void GetBrushSamplePosition(int x, int y, float centerX, float centerY, float radius, out float sampleX, out float sampleY)
+        {
+            if (!useRandomGrain || !quantizeBrushToGrainGrid)
+            {
+                sampleX = x;
+                sampleY = y;
+                return;
+            }
+
+            int blockSize = Mathf.Max(2, grainBlockSize);
+            int baseX;
+            int baseY;
+
+            if (alignGrainToMaskGrid)
+            {
+                baseX = Mathf.FloorToInt(x / (float)blockSize) * blockSize;
+                baseY = Mathf.FloorToInt(y / (float)blockSize) * blockSize;
+            }
+            else
+            {
+                baseX = (Mathf.FloorToInt(x / (float)blockSize) - stampGridOriginX) * blockSize + Mathf.FloorToInt(centerX - radius);
+                baseY = (Mathf.FloorToInt(y / (float)blockSize) - stampGridOriginY) * blockSize + Mathf.FloorToInt(centerY - radius);
+            }
+
+            sampleX = baseX + (blockSize - 1) * 0.5f;
+            sampleY = baseY + (blockSize - 1) * 0.5f;
+        }
+
         private float EvaluateBrush(float normalizedX, float normalizedY)
         {
             float sqrDistance = normalizedX * normalizedX + normalizedY * normalizedY;
@@ -562,6 +610,11 @@ namespace ScratchCard
 
             if (cachedBrushPixels == null || cachedBrushPixels.Length == 0)
             {
+                if (!smoothBrushFalloff)
+                {
+                    return 1f;
+                }
+
                 float distance = Mathf.Sqrt(sqrDistance);
 
                 if (distance <= 0.72f)
@@ -574,7 +627,7 @@ namespace ScratchCard
 
             float u = Mathf.Clamp01(normalizedX * 0.5f + 0.5f);
             float v = Mathf.Clamp01(normalizedY * 0.5f + 0.5f);
-            return SampleBrushBilinear(u, v);
+            return smoothBrushTextureSampling ? SampleBrushBilinear(u, v) : SampleBrushPoint(u, v);
         }
 
         private float SampleBrushBilinear(float u, float v)
@@ -593,6 +646,13 @@ namespace ScratchCard
             return Mathf.Lerp(a, b, ty);
         }
 
+        private float SampleBrushPoint(float u, float v)
+        {
+            int x = Mathf.Clamp(Mathf.RoundToInt(u * (cachedBrushWidth - 1)), 0, cachedBrushWidth - 1);
+            int y = Mathf.Clamp(Mathf.RoundToInt(v * (cachedBrushHeight - 1)), 0, cachedBrushHeight - 1);
+            return GetBrushAmount(x, y);
+        }
+
         private float GetBrushAmount(int x, int y)
         {
             Color32 pixel = cachedBrushPixels[y * cachedBrushWidth + x];
@@ -601,29 +661,50 @@ namespace ScratchCard
             return brightness * alpha;
         }
 
-        private float EvaluateGrain(int x, int y, float centerX, float centerY, float radius, int salt)
+        private float EvaluateGrain(int x, int y, float normalizedX, float normalizedY, int salt)
         {
             if (!useRandomGrain)
             {
                 return 1f;
             }
 
-            int blockSize = Mathf.Max(2, grainBlockSize);
-            int blockX = Mathf.FloorToInt((x - (centerX - radius)) / blockSize);
-            int blockY = Mathf.FloorToInt((y - (centerY - radius)) / blockSize);
+            float distance01 = Mathf.Clamp01(Mathf.Sqrt(normalizedX * normalizedX + normalizedY * normalizedY));
+            float grainT = Mathf.InverseLerp(cleanCenterRadius, 1f, distance01);
 
-            if (Hash01(blockX, blockY, salt) > grainDensity)
+            if (grainT <= 0f)
+            {
+                return 1f;
+            }
+
+            grainT = Mathf.SmoothStep(0f, 1f, grainT);
+            int blockSize = Mathf.Max(2, grainBlockSize);
+            int blockX = alignGrainToMaskGrid ? Mathf.FloorToInt(x / (float)blockSize) : Mathf.FloorToInt(x / (float)blockSize) - stampGridOriginX;
+            int blockY = alignGrainToMaskGrid ? Mathf.FloorToInt(y / (float)blockSize) : Mathf.FloorToInt(y / (float)blockSize) - stampGridOriginY;
+
+            float density = Mathf.Lerp(1f, Mathf.Clamp01(grainDensity * Mathf.Lerp(1f, edgeDensityMultiplier, grainT)), Mathf.Clamp01(grainEdgeBlend + grainT * (1f - grainEdgeBlend)));
+
+            if (Hash01(blockX, blockY, salt) > density)
             {
                 return 0f;
             }
 
-            if (grainStrengthJitter <= 0f)
+            float edgeBand = Mathf.InverseLerp(0.72f, 1f, distance01);
+            edgeBand = Mathf.Clamp01(edgeBand + (Hash01(blockX - 19, blockY + 31, salt + 7) - 0.5f) * edgeStepJitter);
+
+            if (edgeBand > 0f && Hash01(blockX + 53, blockY + 97, salt + 29) < edgeChipChance * edgeBand)
+            {
+                return 0f;
+            }
+
+            float jitterStrength = grainStrengthJitter * Mathf.Lerp(0f, edgeJitterMultiplier, grainT);
+
+            if (jitterStrength <= 0f)
             {
                 return 1f;
             }
 
             float jitter = Hash01(blockX + 101, blockY - 47, salt + 19);
-            return Mathf.Lerp(1f - grainStrengthJitter, 1f, jitter);
+            return Mathf.Lerp(1f - jitterStrength, 1f, jitter);
         }
 
         private float Hash01(int x, int y, int salt)
@@ -699,10 +780,18 @@ namespace ScratchCard
         {
             base.OnValidate();
             maskTextureSize = Mathf.Max(32, maskTextureSize);
-            coverageGridSize = Mathf.Max(8, coverageGridSize);
             brushRadius = Mathf.Max(1f, brushRadius);
             brushSpacing = Mathf.Clamp(brushSpacing, 0.05f, 1f);
             brushStrength = Mathf.Clamp01(brushStrength);
+            grainBlockSize = Mathf.Max(2, grainBlockSize);
+            grainDensity = Mathf.Clamp01(grainDensity);
+            grainStrengthJitter = Mathf.Clamp01(grainStrengthJitter);
+            cleanCenterRadius = Mathf.Clamp01(cleanCenterRadius);
+            grainEdgeBlend = Mathf.Clamp01(grainEdgeBlend);
+            edgeDensityMultiplier = Mathf.Clamp01(edgeDensityMultiplier);
+            edgeJitterMultiplier = Mathf.Clamp01(edgeJitterMultiplier);
+            edgeChipChance = Mathf.Clamp01(edgeChipChance);
+            edgeStepJitter = Mathf.Clamp01(edgeStepJitter);
             completeThreshold = Mathf.Clamp01(completeThreshold);
             progressEventStep = Mathf.Clamp(progressEventStep, 0f, 0.1f);
 
