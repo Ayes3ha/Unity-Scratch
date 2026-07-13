@@ -35,6 +35,7 @@ Important fields:
 - `Complete Threshold`: Progress value that invokes `On Completed`.
 - `Coverage Grid Size`: Low-resolution CPU grid used to estimate progress without GPU readback.
 - `Material Template`: Optional material using `UI/ScratchCard/Cover`. If empty, the component loads the included shader and creates a runtime material.
+- `Disable Interaction When Complete`: If enabled, scratching stops after `Complete Threshold` is reached. If disabled, `On Completed` still fires once, but the player can keep scratching.
 
 ## Brush Textures
 

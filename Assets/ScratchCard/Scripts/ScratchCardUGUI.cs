@@ -24,7 +24,6 @@ namespace ScratchCard
 
         [Header("Mask")]
         [SerializeField, Min(32)] private int maskTextureSize = 512;
-        [SerializeField, Min(8)] private int coverageGridSize = 128;
         [SerializeField] private bool resetOnEnable = true;
 
         [Header("Brush")]
@@ -32,10 +31,18 @@ namespace ScratchCard
         [SerializeField, Range(0.05f, 1f)] private float brushSpacing = 0.35f;
         [SerializeField, Range(0.01f, 1f)] private float brushStrength = 1f;
 
+        [Header("Grain Brush")]
+        [SerializeField] private bool useRandomGrain = true;
+        [SerializeField, Min(2)] private int grainBlockSize = 2;
+        [SerializeField, Range(0f, 1f)] private float grainDensity = 0.65f;
+        [SerializeField, Range(0f, 1f)] private float grainStrengthJitter = 0.35f;
+        [SerializeField] private bool randomizeGrainEveryStamp = true;
+        [SerializeField] private int grainSeed = 12037;
+
         [Header("Interaction")]
         [SerializeField] private bool interactable = true;
         [SerializeField] private bool scratchOnPointerDown = true;
-        [SerializeField] private bool disableInteractionWhenComplete = true;
+        [SerializeField] private bool disableInteractionWhenComplete;
 
         [Header("Completion")]
         [SerializeField, Range(0f, 1f)] private float completeThreshold = 0.7f;
@@ -50,13 +57,13 @@ namespace ScratchCard
         private Material runtimeMaterial;
         private Texture2D maskTexture;
         private Color32[] maskPixels;
-        private byte[] coverageGrid;
-        private int revealedCellCount;
+        private float revealedAmount;
         private int activePointerId = NoPointer;
         private Vector2 lastScratchUv;
         private bool hasLastScratchUv;
         private bool isComplete;
         private float lastReportedProgress = -1f;
+        private int grainStampIndex;
 
         private Color32[] cachedBrushPixels;
         private int cachedBrushWidth;
@@ -69,12 +76,12 @@ namespace ScratchCard
         {
             get
             {
-                if (coverageGrid == null || coverageGrid.Length == 0)
+                if (maskPixels == null || maskPixels.Length == 0)
                 {
                     return 0f;
                 }
 
-                return Mathf.Clamp01((float)revealedCellCount / coverageGrid.Length);
+                return Mathf.Clamp01(revealedAmount / maskPixels.Length);
             }
         }
 
@@ -199,11 +206,11 @@ namespace ScratchCard
                 maskPixels[i] = coveredPixel;
             }
 
-            Array.Clear(coverageGrid, 0, coverageGrid.Length);
-            revealedCellCount = 0;
+            revealedAmount = 0f;
             isComplete = false;
             activePointerId = NoPointer;
             hasLastScratchUv = false;
+            grainStampIndex = 0;
             lastReportedProgress = -1f;
             interactable = true;
 
@@ -224,12 +231,7 @@ namespace ScratchCard
                 maskPixels[i] = revealedPixel;
             }
 
-            for (int i = 0; i < coverageGrid.Length; i++)
-            {
-                coverageGrid[i] = 1;
-            }
-
-            revealedCellCount = coverageGrid.Length;
+            revealedAmount = maskPixels.Length;
             MarkWholeMaskDirty();
             ApplyDirtyPixels();
             isComplete = false;
@@ -264,7 +266,11 @@ namespace ScratchCard
 
         private bool CanScratch()
         {
-            return isActiveAndEnabled && interactable && !isComplete && maskPixels != null && coverImage != null;
+            return isActiveAndEnabled &&
+                   interactable &&
+                   (!isComplete || !disableInteractionWhenComplete) &&
+                   maskPixels != null &&
+                   coverImage != null;
         }
 
         private void SetupMaterial()
@@ -339,7 +345,6 @@ namespace ScratchCard
         private void EnsureMaskTexture()
         {
             int size = Mathf.Max(32, maskTextureSize);
-            int gridSize = Mathf.Max(8, coverageGridSize);
 
             bool needsTexture = maskTexture == null ||
                                 maskTexture.width != size ||
@@ -367,12 +372,7 @@ namespace ScratchCard
 
                 maskTexture.SetPixels32(maskPixels);
                 maskTexture.Apply(false, false);
-            }
-
-            if (coverageGrid == null || coverageGrid.Length != gridSize * gridSize)
-            {
-                coverageGrid = new byte[gridSize * gridSize];
-                revealedCellCount = 0;
+                revealedAmount = 0f;
             }
         }
 
@@ -394,8 +394,7 @@ namespace ScratchCard
 
             maskTexture = null;
             maskPixels = null;
-            coverageGrid = null;
-            revealedCellCount = 0;
+            revealedAmount = 0f;
             hasDirtyPixels = false;
         }
 
@@ -517,7 +516,7 @@ namespace ScratchCard
             int maxX = Mathf.Clamp(Mathf.CeilToInt(centerX + radius), 0, size - 1);
             int minY = Mathf.Clamp(Mathf.FloorToInt(centerY - radius), 0, size - 1);
             int maxY = Mathf.Clamp(Mathf.CeilToInt(centerY + radius), 0, size - 1);
-            bool changed = false;
+            int grainSalt = useRandomGrain && randomizeGrainEveryStamp ? grainStampIndex++ : 0;
 
             for (int y = minY; y <= maxY; y++)
             {
@@ -527,6 +526,7 @@ namespace ScratchCard
                 {
                     float normalizedX = (x - centerX) / radius;
                     float amount = EvaluateBrush(normalizedX, normalizedY) * brushStrength;
+                    amount *= EvaluateGrain(x, y, centerX, centerY, radius, grainSalt);
 
                     if (amount <= 0f)
                     {
@@ -545,14 +545,9 @@ namespace ScratchCard
 
                     byte value = (byte)Mathf.Clamp(nextValue, 0, 255);
                     maskPixels[index] = new Color32(value, value, value, 255);
+                    revealedAmount = Mathf.Min(maskPixels.Length, revealedAmount + (nextValue - oldValue) / 255f);
                     MarkDirtyPixel();
-                    changed = true;
                 }
-            }
-
-            if (changed)
-            {
-                MarkCoverageGrid(uv);
             }
         }
 
@@ -606,45 +601,42 @@ namespace ScratchCard
             return brightness * alpha;
         }
 
-        private void MarkCoverageGrid(Vector2 uv)
+        private float EvaluateGrain(int x, int y, float centerX, float centerY, float radius, int salt)
         {
-            if (coverageGrid == null || coverageGrid.Length == 0)
+            if (!useRandomGrain)
             {
-                return;
+                return 1f;
             }
 
-            int gridSize = Mathf.Max(8, coverageGridSize);
-            float radius = Mathf.Max(0.5f, brushRadius / Mathf.Max(1, maskTextureSize) * gridSize);
-            float centerX = uv.x * (gridSize - 1);
-            float centerY = uv.y * (gridSize - 1);
-            int minX = Mathf.Clamp(Mathf.FloorToInt(centerX - radius), 0, gridSize - 1);
-            int maxX = Mathf.Clamp(Mathf.CeilToInt(centerX + radius), 0, gridSize - 1);
-            int minY = Mathf.Clamp(Mathf.FloorToInt(centerY - radius), 0, gridSize - 1);
-            int maxY = Mathf.Clamp(Mathf.CeilToInt(centerY + radius), 0, gridSize - 1);
+            int blockSize = Mathf.Max(2, grainBlockSize);
+            int blockX = Mathf.FloorToInt((x - (centerX - radius)) / blockSize);
+            int blockY = Mathf.FloorToInt((y - (centerY - radius)) / blockSize);
 
-            for (int y = minY; y <= maxY; y++)
+            if (Hash01(blockX, blockY, salt) > grainDensity)
             {
-                float normalizedY = (y - centerY) / radius;
+                return 0f;
+            }
 
-                for (int x = minX; x <= maxX; x++)
-                {
-                    float normalizedX = (x - centerX) / radius;
+            if (grainStrengthJitter <= 0f)
+            {
+                return 1f;
+            }
 
-                    if (EvaluateBrush(normalizedX, normalizedY) <= 0.15f)
-                    {
-                        continue;
-                    }
+            float jitter = Hash01(blockX + 101, blockY - 47, salt + 19);
+            return Mathf.Lerp(1f - grainStrengthJitter, 1f, jitter);
+        }
 
-                    int index = y * gridSize + x;
-
-                    if (coverageGrid[index] != 0)
-                    {
-                        continue;
-                    }
-
-                    coverageGrid[index] = 1;
-                    revealedCellCount++;
-                }
+        private float Hash01(int x, int y, int salt)
+        {
+            unchecked
+            {
+                uint h = (uint)grainSeed;
+                h ^= (uint)x * 374761393u;
+                h ^= (uint)y * 668265263u;
+                h ^= (uint)salt * 2246822519u;
+                h = (h ^ (h >> 13)) * 1274126177u;
+                h ^= h >> 16;
+                return (h & 0x00FFFFFFu) / 16777215f;
             }
         }
 
